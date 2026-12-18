@@ -99,7 +99,7 @@ func (s *PurchaseService) CreateReservation(ctx context.Context, userID, eventID
 		return nil, fmt.Errorf("begin reservation transaction: %w", err)
 	}
 	defer tx.Rollback()
-w
+
 	unitIDs, err := lockAvailableUnits(ctx, tx, eventID, quantity)
 	if err != nil {
 		return nil, err
