@@ -210,3 +210,54 @@ Chronological record of all operations: ingests, queries, lint passes, and struc
 
 **Pages updated:**
 - `concepts/interview-tradeoffs.md` - added a Mermaid architecture diagram and the main purchase-flow steps, including Stripe webhook settlement, outbox publishing, Redis session scope, and on-demand expiry reclamation.
+
+## [2026-11-30] query | Full-system architecture trade-offs for interview prep
+
+**Prompt:** Expand the interview guide to cover pros, cons, rationale, alternatives, current implementation limits, and scale-up decisions for each major part of the system.
+
+**Pages updated:**
+- `concepts/interview-tradeoffs.md` - expanded to cover service boundaries, Go, shared MySQL, Redis roles, Kafka alternatives and semantics, email retry implementation status, auth and PII, catalog/API scope, Docker Compose, CI, testing, spec-driven development with AI, observability, scale limits, and a project-level interview answer.
+- `concepts/trade-offs.md` - corrected the executive summary and example to describe current MySQL reservation-unit allocation.
+- `index.md` - updated the interview guide summary.
+
+**Key clarifications:**
+- Redis locks were an earlier design experiment; Redis currently serves sessions and rate limiting, while MySQL owns inventory.
+- Kafka supports asynchronous purchase notifications, but a simpler queue could fit the current single active email consumer; Kafka is also a learning choice.
+- Email retry code does not currently persist retry counters and attempt times, so the documented retry/dead-letter policy is not reliably enforced.
+- The project uses a shared MySQL server, local single-broker Kafka, Stripe test mode, and a manual local reservation burst; these do not establish production capacity or readiness.
+- Spec-driven development gives AI bounded requirements and reviewable tasks, but does not replace human design review or verification.
+
+## [2026-12-06] query | Reservation reclamation lock trade-off
+
+**Prompt:** Add the tradeoff between row-level locks and a global lock for concurrent lazy expiry reclamation.
+
+**Pages updated:**
+- `concepts/trade-offs.md` - documented the current `FOR UPDATE SKIP LOCKED` approach, its concurrency benefit and temporary-conflict cost, and the per-event and system-wide lock alternatives.
+- `concepts/interview-tradeoffs.md` - added an interview explanation and recommendation to retain row-level locking unless measurements show a problem.
+
+**Key clarification:**
+- Current code locks bounded batches of expired reservation rows, not a global mutex. A per-event lock could serialize cleanup for one event; a system-wide lock would unnecessarily block unrelated events. MySQL named locks are session-scoped and need explicit release.
+
+## [2026-12-06] query | Tables touched by transactional outbox
+
+**Prompt:** Add the database tables changed during purchase settlement, outbox publication, and email delivery.
+
+**Pages updated:**
+- `entities/ticket-service.md` - listed the four tables in the atomic settlement transaction and the later outbox/email status writes.
+- `concepts/trade-offs.md` and `concepts/interview-tradeoffs.md` - expanded the transactional outbox walkthrough with table names and relay updates.
+
+**Key clarification:**
+- Settlement updates `event_db.reservation_units` and `ticket_db.reservations`, and inserts into `ticket_db.tickets` and `ticket_db.outbox_events`. The relay updates the outbox row after that transaction; the Email Service writes delivery state to `email_db.email_status`.
+
+## [2026-12-18] query | Senior interview guide and architecture review
+
+**14:41 Singapore time.** Reviewed all 26 Markdown files. Updated the index, overview, schema catalog and review guidance, all seven entities, twelve concepts and three source maps. Preserved prior log entries as historical observations.
+
+- Start with the mock interview and the architecture decision record. New examples cover shared sessions versus local maps, Kafka versus jobs and queues, and a last-unit race in MySQL.
+- Traced the two booking transactions, the Stripe boundary, relay leases, consumer offsets, email status writes and retry behavior. The delivery row stores a plaintext address and uses the catalog event ID as its ticket ID. Retry time persists, but the counter does not advance.
+- Earlier entries describing automatic at-least-once processing need qualification. A later successful commit can pass a failed offset. A replay can also repeat a side effect.
+- The 2026-11-16 simulation is historical evidence about quantity-one holds. No new performance run was made. A compile-only check of the Ticket service package found an existing undefined identifier on line 102 of purchase_service.go. Application sources were left untouched.
+
+## [2026-12-18] lint | Wiki consistency and links
+
+**14:41 Singapore time.** Checked the index against the complete on-disk inventory, including the ignored interview and unit-pool pages. Checked local source paths, heading links, wiki references, YAML metadata, table widths, fenced blocks and JSON examples. Corrected stale relative paths, schema claims and payment diagrams. Earlier source descriptions and measurements remain dated in this log.

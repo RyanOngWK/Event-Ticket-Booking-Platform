@@ -32,6 +32,10 @@ flowchart LR
             c6["testing-strategy.md"]
             c7["constitution.md"]
             c8["trade-offs.md"]
+            c9["interview-tradeoffs.md"]
+            c10["kafka-producer.md"]
+            c11["kafka-consumer.md"]
+            c12["ci-cd-pipeline.md"]
         end
         subgraph sources["sources/"]
             s1["specs.md"]
@@ -57,7 +61,7 @@ The wiki layer is read/write by the LLM. Raw sources are read-only — the LLM r
 
 ### Frontmatter
 
-Every wiki page starts with YAML frontmatter:
+Entity, concept, source-map and overview pages use YAML frontmatter. The index, append-only log and this manual are navigation and maintenance files.
 
 ```yaml
 ---
@@ -98,10 +102,16 @@ updated: YYYY-MM-DD
 2. `## Files` — table: file path, description, key wiki pages it maps to
 3. `## Ingest History` — which wiki pages were created/updated from these sources, when
 
+### Reviewing an architecture explanation
+
+Use [[index]] to find the related guides. For an interview answer, check the definition, the project requirement, the strongest realistic alternative, the cost, a concrete failure and the evidence that would change the choice. Trace one call into its stored state. Separate project policy, implemented behavior, historical measurements and proposed changes.
+
+For example, compare [[kafka-consumer]] with the Go loop before inferring delivery guarantees from a configuration flag. For a load result, cite the dated [[log]] entry and retain its workload, dependencies and limits. Earlier log entries preserve historical context.
+
 ### Linking Convention
 
 - Links to other wiki pages use `[[page-name]]` WikiLink syntax (Obsidian-compatible)
-- Links to raw source files use relative paths: `[filename](../specs/001-event-ticket-booking/spec.md)`
+- Links to raw source files use relative paths: `[spec](../specs/001-event-ticket-booking/spec.md)` from the wiki root or `[spec](../../specs/001-event-ticket-booking/spec.md)` from a subdirectory
 - Links to external resources use full URLs
 
 ### Naming Convention

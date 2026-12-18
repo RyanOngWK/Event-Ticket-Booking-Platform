@@ -2,17 +2,17 @@
 title: "Project Constitution"
 category: "concept"
 tags: [governance, principles, security, concurrency, decoupling, tdd]
-source_count: 3
-updated: 2026-11-16
+source_count: 4
+updated: 2026-12-18
 ---
 
 # Project Constitution
 
 ## Overview
 
-The constitution is the immutable governing document for all development. Four non-negotiable principles constrain every downstream decision — spec, plan, tasks, implementation, review. Any PR that violates a MUST principle is rejected. The constitution is versioned (semver) and amended through a documented process.
+The constitution records requirements that reviewers are expected to enforce. A requirement is a design constraint. Demonstrating compliance takes separate evidence from the code, tests and release process.
 
-**Source**: [constitution.md](../.specify/memory/constitution.md)
+**Source**: [constitution.md](../../.specify/memory/constitution.md)
 
 **Version**: 1.1.0 | **Ratified**: 2025-07-14; amended 2026-11-16
 
@@ -42,10 +42,9 @@ The constitution is the immutable governing document for all development. Four n
 ## Technical Constraints
 
 - **Encryption**: AES-256-GCM column-level or application-level
-- **Inventory Concurrency**: MySQL reservation-unit rows with transactional row locking
 - **Message Broker**: Apache Kafka, topics follow `<domain>.<event>` naming
 - **Inventory Concurrency**: MySQL reservation-unit rows and transactional row locking
-- **Containerization**: Docker Compose for local, K8s for production (deferred)
+- **Containerization**: Docker, with Kubernetes or Compose for local orchestration
 
 ## Development Gates
 
@@ -53,6 +52,21 @@ The constitution is the immutable governing document for all development. Four n
 2. **Pull Request**: Unit + integration tests, CI pass, security scan
 3. **Code Review**: At least one approval, must verify constitution compliance
 4. **Deployment**: No deployment without passing CI, staging validation before production
+
+## Rationale and implementation review
+
+| Principle | Why require it? | What to challenge in the implementation |
+|---|---|---|
+| Security | Limit exposure if profile storage leaks | [[user-service]] encrypts fields, but [[email-service]] persists a plaintext recipient and logs it. A shared environment key falls short of the required managed custody |
+| Concurrency | Only one owner may claim a unit | [[ticket-service]] commits temporary holds first. Final sale, ticket and outbox commit together at settlement. A request can still lose temporarily to locked rows |
+| Decoupling | A notification outage should delay mail without cancelling a sale | Kafka is mandated. The [consumer](../../services/shared/pkg/kafka/consumer.go) can advance past failures. Correlation IDs alone do not supply idempotency |
+| TDD | Protect behavior through change | [[ci-cd-pipeline]] runs tests, but the workflow lacks the coverage report, threshold and security scan described by policy. Test-first development cannot be inferred from a passing run |
+
+## Alternatives and trade-offs
+
+A principle describes the outcome, while a technical constraint can narrow the implementation. A SQL job table could isolate email latency, yet replacing Kafka would require amending the broker constraint. Likewise a conditional decrement can prevent negative stock, while version 1.1.0 requires individual unit claims. Explain both the engineering alternative and the project rule.
+
+The benefit of written policy is a shared review standard. The maintenance cost is drift. For example the original [research](../../specs/001-event-ticket-booking/research.md) describes an older concurrency choice. Resolve contradictions using current requirements for intent and current code for behavior. See [[sources/specs]].
 
 ## Governance
 

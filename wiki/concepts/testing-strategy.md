@@ -2,82 +2,50 @@
 title: "Testing Strategy"
 category: "concept"
 tags: [testing, tdd, unit-tests, integration-tests, e2e, coverage]
-source_count: 8
-updated: 2026-11-16
+source_count: 9
+updated: 2026-12-18
 ---
 
 # Testing Strategy
 
 ## Overview
 
-Testing spans unit, integration, end-to-end, and an explicit local burst simulation. Many tests use embedded or mocked dependencies; the burst simulation exercises the real reservation handler and MySQL unit allocator, but it is a manual load tool rather than an automated regression test. Testing is a MUST principle under the [[constitution]] (Principle IV: Test-Driven Development).
+A test is useful evidence only for the parts it runs. This repository mixes fast isolated checks, tagged router tests and a manual burst against real stores. Start with the invariant and identify which dependency must be real to test it.
 
-## Test Pyramid
+## Implementation and evidence
 
-```mermaid
-%%{init: {'theme': 'base'}}%%
-pie showData
-    "E2E (1 test)" : 1
-    "Integration (4 files, 24 tests)" : 4
-    "Unit (16 files, 87 tests)" : 16
-```
+| Entry point from [Makefile](../../Makefile) | What runs | What it cannot establish |
+|---|---|---|
+| `make test-unit` | Default Go tests across services, including crypto, middleware, service logic and mock providers | [Some untagged purchase tests](../../services/ticket/internal/service/purchase_service_test.go) attempt local MySQL and can skip on open or ping failure. Inspect verbose output and verify the driver is registered by the test binary |
+| `make test-integration` | Adds integration-tagged files. [Ticket tests](../../services/ticket/tests/integration/integration_test.go) use a router, embedded miniredis and stub handlers for auth and health | No actual last-unit SQL race in those handlers. Enabling the tag also runs ordinary eligible tests |
+| `make test-e2e` | [TestE2ERegisterLoginBrowse](../../services/e2e/e2e_test.go) uses an in-process router and stubs | No deployed four-service checkout, webhook, Kafka offset or delivery test |
+| `make simulate-reservations` | [Local load generator](../../services/ticket/cmd/loadsim/main.go) runs real HTTP handler, middleware, Redis with synthetic keys, MySQL and a fake gateway | No Stripe network, settlement, relay or consumer. Requires a disposable configured database and Redis. Writes temporary data |
 
-Test counts and coverage should be refreshed after the reservation-unit concurrency test is added.
+## Rationale and alternatives
 
-### Unit Tests (87)
-- **Scope**: Individual functions in isolation
-- **Dependencies**: Mocked (mock repositories, mock providers)
-- **Speed**: <1ms per test
-- **Tools**: Go standard `testing` package, `testify/mock`
-- **Example**: Test that `purchase()` correctly rejects when fewer reservation units than requested are available
+A fake provider reliably forces timeouts. It cannot tell you which columns survived a restart. [Email consumer tests](../../services/email/internal/consumer/consumer_test.go) call the handler directly and bypass the broker loop. A mock retaining a Go pointer can even appear to remember a counter never persisted by SQL. Use a real reload for persistence, two real connections for locking and a real broker for offset progression. A full environment on every assertion would cost startup time and make failures harder to localize.
 
-### Integration Tests
-- **Scope**: Full HTTP router with real middleware, mock repositories
-- **Dependencies**: `miniredis` (embedded Redis), mock MySQL repos
-- **Speed**: ~10-50ms per test
-- **Example**: Full purchase flow through HTTP handler and persistent inventory transaction
+## What the burst actually measured
 
-### E2E Tests (1)
-- **Scope**: Cross-service smoke test
-- **Flow**: register → login → browse events → purchase
-- **Purpose**: Validates that services integrate correctly end-to-end
+The 2026-11-16 simulation entry in [[log]] records **10,000 quantity-one requests, 500 holds, 9,500 conflicts and zero 5xx or transport errors**. The run took 9.429 seconds. Median latency was 5.316 seconds, p95 was 9.088 seconds and p99 was 9.352 seconds. Up to 1,000 client connections and 100 MySQL connections were allowed. The recorded latency includes waiting on the client.
 
-## Zero External Dependencies at Test Time
+The generator compares pending reservations with reserved rows, checks capacity and ensures successful responses do not exceed pending holds. This makes sense for quantity one. A two-ticket hold needs a different assertion. Counts can also match with incorrect owner links. About 1,061 requests/s across this burst includes rejected requests. Dividing 500 by 9.429 gives roughly 53 successful holds/s averaged over the run. Neither figure estimates sustainable paid sales/s.
 
-All tests use:
-- `miniredis` — embedded Go Redis server (no Docker Redis needed)
-- Mock repositories — no MySQL connection needed
-- Mock Kafka producers — no Kafka broker needed
+## Trade-offs and next tests
 
-This is critical: tests must be runnable in CI without infrastructure, and must complete in under 15 seconds to not slow down the development feedback loop.
+| Proposed experiment | Assertion that would catch a real defect |
+|---|---|
+| Race two SQL connections for the last unit, then roll back the winner | At most one current owner, subsequent retry can succeed. Multi-unit requests allocate all or none |
+| Race owner status expiry against two matching success webhooks | Either one ticket, correct sold quantity and one outbox row, or release and recoverable refund work. Never both ownership outcomes |
+| Fail the outbox insert after selling units | No committed sold transition or ticket. External payment still needs recovery |
+| Crash relay after broker acceptance and replay | Same event ID survives. One unique delivery job should result after hardening |
+| Fail offset 41, succeed at 42, restart | Account for both records or durable quarantine. Current loop can skip 41 |
+| Force repeated provider errors with fresh SQL reads | Counter advances, deadlines increase and terminal state persists. Current repository fails that expectation |
+| Kill Redis between authentication and expiry refresh | Compare current request result with next request and distinguish missing key from outage |
+| Load a hot event alongside quiet events | Compare per-route latency, SQL wait time, queue depth, conflicts and paid completions. Separate contention from genuine stock exhaustion |
 
-## Inventory Concurrency
-
-The former embedded-Redis lock contention checks were removed with the Redlock purchase path. Inventory allocation now relies on MySQL's `FOR UPDATE SKIP LOCKED` and the unit-pool transaction described in [[reservation-unit-pool]]. `make simulate-reservations` launches 10,000 local HTTP clients against a temporary 500-unit event, with fake Redis sessions and a fake payment gateway. It verifies that reserved unit rows match pending reservations and do not exceed capacity. This manual burst does not replace an automated regression test or a production-scale benchmark.
-
-## Constitution Requirements
-
-- "All core business logic MUST be covered by unit tests AND integration tests before deployment"
-- "Minimum code coverage for core business logic: 80%"
-- "Tests MUST be written before implementation (TDD: Red → Green → Refactor)"
-
-## Coverage Gaps (Known)
-
-- Kafka consumer integration is tested at the unit level (mock consumer), not with a real Kafka broker
-- Cross-database read paths (Ticket → Event DB) tested via mock, not real MySQL
-- Email provider integration tested with `LogProvider` only
-
-## Running Tests
-
-```bash
-make test-unit          # 87 unit tests
-make test-integration   # 24 integration tests
-make test-e2e           # Cross-service smoke test
-```
+These are proposed regression tests. The [[constitution]] asks for TDD and 80% core coverage. The [workflow](../../.github/workflows/ci.yml) does not measure that threshold. For high confidence, keep the fast checks, add a required real-dependency lane that fails on missing prerequisites and run the Go race detector separately for in-process races. It cannot detect a database isolation error.
 
 ## Cross-references
 
-- [[constitution]] — Principle IV (Test-Driven Development)
-- [[reservation-unit-pool]] — transactional inventory concurrency design
-- [[user-service]], [[event-service]], [[ticket-service]], [[email-service]] — each has its own test files
-- [[sources/code-structure]] — test file locations
+[[reservation-unit-pool]], [[ticket-service]], [[user-service]], [[event-service]], [[email-service]], [[ci-cd-pipeline]] and [[sources/code-structure]].

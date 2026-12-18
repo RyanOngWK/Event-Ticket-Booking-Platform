@@ -2,85 +2,45 @@
 title: "Email Retry Strategy"
 category: "concept"
 tags: [email, retry, kafka, idempotency, dead-letter, reliability]
-source_count: 7
-updated: 2025-07-16
+source_count: 8
+updated: 2026-12-18
 ---
 
 # Email Retry Strategy
 
 ## Overview
 
-The [[email-service]] uses exponential backoff for failed email deliveries, with a dead-letter mechanism after 5 failed attempts. This ensures that transient failures (SMTP timeout, rate limiting, network blip) are retried, while persistent failures (invalid email, provider outage) are surfaced for manual investigation.
+A retry is a fresh attempt at work that may already have happened. Backoff spaces attempts so a struggling dependency can recover. A dead letter is work set aside for inspection after policy says to stop. The code defines a delay schedule and a `dead` status. **Normal SQL-backed failures do not advance through that schedule.**
 
-## Retry Schedule
+## Rationale
 
-```mermaid
-flowchart LR
-    A["Attempt 1<br/>immediate"] --> B["Attempt 2<br/>+1m"]
-    B --> C["Attempt 3<br/>+5m"]
-    C --> D["Attempt 4<br/>+15m"]
-    D --> E["Attempt 5<br/>+1h"]
-    E --> F["Attempt 6<br/>+4h"]
-    F --> DL["dead-letter"]
-```
-
-After 5 failures (6 total attempts including the initial), status transitions to `dead`. The record remains queryable in `email_db.email_status` for manual investigation.
-
-### Timeout Provision
-
-If an email delivery has not succeeded within 24 hours of creation, status transitions to `dead` regardless of retry count.
+A temporary timeout can resolve without intervention. Immediately retrying every timeout during an outage multiplies demand. Waiting forever on one bad address delays unrelated bookings. Recording work in SQL allows a separate worker to revisit it while the consumer continues. It also creates a new obligation to claim work safely and persist enough information to reproduce it.
 
 ## Implementation
 
-### Consumer Processing
+Trace [the consumer](../../services/email/internal/consumer/consumer.go), [the retry worker](../../services/email/internal/sender/retry.go) and [UpdateStatus](../../services/email/internal/repository/email_repo_mysql.go) together.
 
-```mermaid
-flowchart TD
-    A["Consume ticket.purchased"] --> B["Extract booking_ref"]
-    B --> C{"Check email_status<br/>for booking_ref"}
-    C -->|"found status=sent"| SKIP["Skip (idempotent)"]
-    C -->|"found status=failed/pending"| D["Resume from state"]
-    C -->|"not found"| D["Create new record<br/>status=pending"]
-    D --> E["Fetch + decrypt user email<br/>from user_db"]
-    E --> F["EmailProvider.Send()"]
-    F -->|success| G["UPDATE status='sent'"]
-    G --> H["Commit Kafka offset"]
-    F -->|failure| I["UPDATE status='failed'<br/>retry_count += 1"]
-    I --> J{"retry_count >= 5?"}
-    J -->|yes| K["UPDATE status='dead'<br/>log correlation ID"]
-    J -->|no| L["Do NOT commit offset<br/>schedule retry"]
-    L --> A
-```
+| Time in an illustrative failing-provider run | What the code does | Persisted result |
+|---|---|---|
+| 12:00 | Create pending row at count 0, initial send fails. Helper receives 1 but forwards only status | `failed`, count 0, last attempt 12:00 |
+| About 12:00:30 | Scanner fetches pending and failed rows, sees delay at index 0 is one minute | Too early |
+| At or after 12:01 | Retry sends generic subject and body to the plaintext `recipient_hash`. Failure computes 1 again | `failed`, count 0, new attempt time |
+| Next eligible scan | Reloads count 0 | Same first delay again |
 
-### Idempotency
+The loop sleeps 30 seconds between passes. `last_attempt_at` **is** updated. A pending row with a null timestamp is immediately eligible, so the scanner can race the first send. The delay array is 1m, 5m, 15m, 1h, 4h. The worker checks for count five, but the helpers drop the new count. There is no 24-hour cutoff, durable attempt history or Kafka dead-letter topic. The default [LogProvider](../../services/email/internal/sender/sender.go) returns success, so this failure needs a test double.
 
-The `booking_ref` (from the `ticket.purchased` event) serves as the idempotency key. The consumer checks `email_status` for an existing record with that key before processing. This handles:
-- Kafka at-least-once delivery (duplicate messages)
-- Consumer restart before offset commit
-- Manual retry of dead-lettered records
+## Trade-offs and proposed correction
 
-## Pluggable Provider Interface
+1. **Define the budget.** For example, one initial send plus five retries. Store completed retries separately from total attempts. The first failure schedules delay index zero. Merely persisting the consumer’s proposed count of one would skip the first delay. Bound maximum age, classify permanent errors and add randomized jitter to prevent synchronized retries.
+2. **Persist before acknowledging.** Insert one job per booking and notification type under a unique key. Preserve a safe way to rebuild the original confirmation. A generic resend without the reference does not meet that requirement. Commit the Kafka offset only after a durable handoff or durable quarantine.
+3. **Claim due rows.** Index the due time, lease a small batch transactionally, commit, then send outside the lock. Persist status, count, last attempt, next deadline and sanitized error together, checking lease ownership. Reclaim abandoned leases. The current unbounded scan has no such claim.
+4. **Handle ambiguous success.** A provider may accept a message before the worker crashes. A unique job row prevents two jobs but cannot undo that external send. Reuse a provider idempotency key if supported or reconcile an unknown outcome before resending. A dead row needs an owner and controlled replay.
+5. **Prove the policy.** Reload from real MySQL after every failure with a controlled clock. Check each delay, terminal behavior, two competing workers and a crash after provider acceptance. Alert on oldest due work, duplicate attempts and terminal failures. Kafka lag alone misses work already handed to SQL.
 
-```go
-type EmailProvider interface {
-    Send(ctx context.Context, to string, subject string, body string) error
-}
-```
+## Alternatives
 
-Current implementation: `LogProvider` (stdout). Real SMTP/SendGrid/Mailgun providers are a deploy-time swap-in — no business logic changes needed.
-
-## Dead-Letter Investigation
-
-When a record reaches `dead` status:
-- The correlation ID is logged for traceability
-- The record persists in `email_db.email_status` with full failure history
-- Manual investigation: query by `status='dead'`, review retry_count and last_attempt_at
+Retrying inline is simple for a very short transient error but blocks the only purchase partition. Retry topics separate delayed work from the main stream but require scheduling, routing and a replay policy. SQL already exists and makes pending work queryable. Its cost is polling and coordinated claims. Keep this separate from [[kafka-producer]] retries, which handle publication before Email sees the record.
 
 ## Cross-references
 
-- [[email-service]] — implements this strategy
-- [[kafka]] — message delivery and offset management
-- [[ticket-service]] — producer of purchase events (booking_ref)
-- [[pii-encryption]] — email decryption at read time
-- [[constitution]] — Principle III (Service Decoupling), idempotency requirement
-- [[trade-offs]] — dead-letter escalation decision
+[[email-service]] owns the worker. [[kafka-consumer]] explains the handoff, [[pii-encryption]] the address exposure and [[testing-strategy]] the evidence gap.
